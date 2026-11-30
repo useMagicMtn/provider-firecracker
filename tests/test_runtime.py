@@ -134,7 +134,7 @@ class ImagePreparationTests(unittest.TestCase):
             env=dict(runtime.os.environ, MAGICMTN_FIRECRACKER_CONFIG=str(config_file), MAGICMTN_FIRECRACKER_IMAGES='{}'),
             timeout=5)
         self.assertEqual(process.returncode, 0, process.stderr)
-        result = json.loads(process.stdout)
+        result = json.loads(process.stdout)["ok"]
         self.assertEqual(result['image'], self.image)
         self.assertEqual(result['platform'], host_platform)
         self.assertEqual(list((self.root / 'state').iterdir()), [self.root / 'state/.lock'])
@@ -184,6 +184,20 @@ class ImagePreparationTests(unittest.TestCase):
         with patch.object(runtime.platform, 'machine', return_value='x86_64'), patch.dict(runtime.os.environ, {'MAGICMTN_FIRECRACKER_IMAGES': json.dumps({self.reference: 'canonical'})}):
             with self.assertRaises(ValueError):
                 runtime.prepare_image({'linux/amd64': self.image}, self.config)
+
+
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_runtime_failures_are_structured_and_private(self):
+        for error, reason in [(PermissionError('private /secret/path'), 'permission_denied'),(ValueError('private command'), 'configuration_invalid'),(RuntimeError('private upstream response'), 'runtime_failed')]:
+            result=runtime.failure(error,'exec')['failure']
+            self.assertEqual(result['diagnostics']['reason'],reason)
+            self.assertEqual(result['diagnostics']['context'],{'operation':'exec'})
+            self.assertFalse(result['error']['retryable'])
+            self.assertNotIn('private',json.dumps(result))
+        result=runtime.failure(runtime.ProviderFailure('Firecracker API rejected configuration','api_rejected','Check prepared kernel and TAP interface.',400),'create')['failure']
+        self.assertEqual(result['diagnostics']['upstream_status'],400)
 
 
 if __name__ == '__main__':

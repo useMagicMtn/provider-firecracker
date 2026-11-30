@@ -17,6 +17,36 @@ import time
 import uuid
 
 
+class ProviderFailure(RuntimeError):
+    def __init__(self, message, reason='runtime_failed', action='Inspect the VM state and host prerequisites before retrying; the operation may have taken effect.', status=None):
+        super().__init__(message)
+        self.reason, self.action, self.status = reason, action, status
+
+
+class ConfigurationFailure(ProviderFailure, ValueError):
+    def __init__(self, message):
+        super().__init__(message, 'configuration_invalid', 'Correct the prepared image, host configuration, or request described by this diagnostic before retrying.')
+
+
+def failure(error, operation):
+    reason, message, action, status, code = 'runtime_failed', 'Firecracker runtime operation failed', 'Inspect VM state, host prerequisites, and provider configuration before retrying.', None, 'upstream_unavailable'
+    if isinstance(error, ProviderFailure):
+        reason, message, action, status = error.reason, str(error), error.action, error.status
+        if reason == "configuration_invalid": code = "invalid_request"
+    elif isinstance(error, PermissionError):
+        reason, message, action = 'permission_denied', 'Firecracker host access was denied', 'Check KVM, TAP, kernel/rootfs, SSH key, and state-directory permissions for the provider user.'
+    elif isinstance(error, FileNotFoundError):
+        reason, message, action = 'prerequisite_missing', 'A Firecracker host prerequisite was not found', 'Check Python, Firecracker, OpenSSH, configured files, and the private state directory.'
+    elif isinstance(error, (ValueError, KeyError, TypeError)):
+        reason, message, action, code = 'configuration_invalid', 'Firecracker configuration or request is invalid', 'Validate the configuration JSON, prepared image mapping, canonical sandbox ID, and execution limits.', 'invalid_request'
+    elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        reason, message, action = 'runtime_timeout', 'Firecracker runtime deadline expired', 'Inspect the VM process and guest connectivity; do not automatically replay commands.'
+    context = {'operation': operation} if operation in ('prepare_image','create','status','terminate','exec') else {}
+    diagnostics = dict(reason=reason, action=action, context=context)
+    if status is not None: diagnostics['upstream_status'] = status
+    return {'failure': {'error': dict(code=code, retryable=False, message=message), 'diagnostics': diagnostics}}
+
+
 def identity(pid):
     try:
         # comm may contain spaces and parentheses.
@@ -42,7 +72,7 @@ def stop(record):
             if not select.select([fd], [], [], 5)[0]:
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
                 if not select.select([fd], [], [], 5)[0]:
-                    raise RuntimeError('VM did not stop; retain state for cleanup')
+                    raise ProviderFailure('VM did not stop; retain state for cleanup')
     finally:
         os.close(fd)
 
@@ -61,7 +91,7 @@ def api(path, route, body):
         response = conn.getresponse()
         data = response.read()
         if response.status != 204:
-            raise RuntimeError(f'Firecracker API {route}: {response.status}: {data!r}')
+            raise ProviderFailure('Firecracker API rejected the VM configuration', 'api_rejected', 'Check the kernel, rootfs, machine configuration, and prepared TAP interface.', response.status)
     finally:
         conn.close()
 
@@ -106,41 +136,41 @@ def prepare_image(images, config):
     architectures = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}
     architecture = architectures.get(platform.machine())
     if architecture is None:
-        raise ValueError('unsupported Firecracker host architecture')
+        raise ConfigurationFailure('unsupported Firecracker host architecture')
     host_platform = 'linux/' + architecture
     image = images.get(host_platform)
     if not isinstance(image, dict):
-        raise ValueError('image has no manifest for ' + host_platform)
+        raise ConfigurationFailure('image has no manifest for ' + host_platform)
     repository, digest = image.get('repository'), image.get('digest')
     if not isinstance(repository, str) or not repository or not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
-        raise ValueError('an immutable OCI image reference is required')
+        raise ConfigurationFailure('an immutable OCI image reference is required')
     reference = repository + '@' + digest
     mapping = json.loads(os.environ.get('MAGICMTN_FIRECRACKER_IMAGES', '{}'))
     if not isinstance(mapping, dict):
-        raise ValueError('image mappings must be a JSON object')
+        raise ConfigurationFailure('image mappings must be a JSON object')
     definitions = config.get('images', {})
     label = mapping.get(reference)
     if label is None:
         matches = [name for name, definition in definitions.items()
                    if definition.get('reference') == reference]
         if len(matches) != 1:
-            raise ValueError('configure one prepared kernel/rootfs with the requested image reference')
+            raise ConfigurationFailure('configure one prepared kernel/rootfs with the requested image reference')
         label = matches[0]
     if not isinstance(label, str) or not label or len(label) > 512 or label not in definitions:
-        raise ValueError('image mapping must name a configured prepared image')
+        raise ConfigurationFailure('image mapping must name a configured prepared image')
     definition = definitions[label]
     if definition.get('reference', reference) != reference:
-        raise ValueError('prepared image reference differs from the requested digest')
+        raise ConfigurationFailure('prepared image reference differs from the requested digest')
     if definition.get('platform', host_platform) != host_platform:
-        raise ValueError('prepared image platform differs from the host')
+        raise ConfigurationFailure('prepared image platform differs from the host')
     for name in ('kernel', 'rootfs'):
         path = Path(definition[name])
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.R_OK):
-            raise ValueError('prepared ' + name + ' must be an absolute, readable file')
+            raise ConfigurationFailure('prepared ' + name + ' must be an absolute, readable file')
     with Path(definition['rootfs']).open('rb') as rootfs:
         rootfs.seek(1024 + 56)
         if rootfs.read(2) != b'\x53\xef':
-            raise ValueError('prepared rootfs must contain an ext4 filesystem')
+            raise ConfigurationFailure('prepared rootfs must contain an ext4 filesystem')
     mapping[reference] = label
     return {'image': image, 'platform': host_platform, 'artifact': label,
             'configuration': {'MAGICMTN_FIRECRACKER_IMAGES': json.dumps(mapping)}}
@@ -152,14 +182,14 @@ def dispatch(request, config, root):
         return prepare_image(request['images'], config)
     if op == 'create':
         if not os.access('/dev/kvm', os.R_OK | os.W_OK):
-            raise RuntimeError('install Firecracker and grant this user access to /dev/kvm first')
+            raise ProviderFailure('KVM access is unavailable', 'kvm_unavailable', 'Use a Linux KVM host and grant the provider user read/write access to /dev/kvm.')
         template = request['template'].removeprefix('image:').split('|', 1)[0]
         mapping = json.loads(os.environ.get('MAGICMTN_FIRECRACKER_IMAGES', '{}'))
         image = config['images'][mapping[template]]
         used = {json.loads(p.read_text())['slot']['tap'] for p in root.glob('*/record.json')}
         slot = next((s for s in config['slots'] if s['tap'] not in used), None)
         if slot is None:
-            raise RuntimeError('no free prepared network slots; clean up existing sandboxes')
+            raise ProviderFailure('No free prepared network slots', 'capacity_exhausted', 'Terminate unused sandboxes and confirm process cleanup before reusing a slot.')
         directory = root / str(uuid.uuid4())
         directory.mkdir(mode=0o700)
         record = None
@@ -171,13 +201,13 @@ def dispatch(request, config, root):
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
             record = {'pid': child.pid, 'start': identity(child.pid), 'slot': slot}
             if record['start'] is None:
-                raise RuntimeError('Firecracker exited during launch')
+                raise ProviderFailure('Firecracker exited during launch')
             (directory / 'record.json').write_text(json.dumps(record))
             for _ in range(100):
                 if sock.exists():
                     break
                 if not alive(record):
-                    raise RuntimeError('Firecracker exited during launch')
+                    raise ProviderFailure('Firecracker exited during launch')
                 time.sleep(.05)
             api(sock, '/machine-config', {'vcpu_count': 2, 'mem_size_mib': 2048})
             api(sock, '/boot-source', {'kernel_image_path': image['kernel'], 'boot_args': slot['boot_args']})
@@ -187,12 +217,12 @@ def dispatch(request, config, root):
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 if not alive(record):
-                    raise RuntimeError('VM exited before SSH became ready')
+                    raise ProviderFailure('VM exited before SSH became ready')
                 if ssh(record, ['true'], 5, 1024)['exit_code'] == 0:
                     break
                 time.sleep(.5)
             else:
-                raise RuntimeError('guest SSH did not become ready; check network and known_hosts')
+                raise ProviderFailure('guest SSH did not become ready; check network and known_hosts')
             return {'provider_id': directory.name, 'status': 'running', 'create_time_ms': int(time.time()*1000), 'metadata': {'image': template}}
         except BaseException:
             if record is not None:
@@ -206,7 +236,7 @@ def dispatch(request, config, root):
             return 'missing'
         if op == 'terminate':
             return None
-        raise RuntimeError('sandbox missing')
+        raise ProviderFailure('sandbox missing')
     record = json.loads(path.read_text())
     if op == 'status':
         return 'running' if alive(record) else 'stopped'
@@ -216,31 +246,32 @@ def dispatch(request, config, root):
         return None
     if op == 'exec':
         if not alive(record):
-            raise RuntimeError('sandbox is stopped')
+            raise ProviderFailure('sandbox is stopped')
         timeout = request['timeout_ms']
         limit = request['max_output_bytes']
         if not 1 <= timeout <= 30000 or not 1 <= limit <= 1048576:
-            raise ValueError('invalid execution limits')
+            raise ConfigurationFailure('invalid execution limits')
         # Guest timeout also bounds the remote process after an SSH disconnect.
         return ssh(record, ['timeout', '-k', '1', str(timeout/1000), request['command'], *request['args']], timeout/1000 + 1, limit)
-    raise ValueError('unknown operation')
+    raise ConfigurationFailure('unknown operation')
 
 
 def main():
     os.umask(0o077)
-    config = json.loads(Path(os.environ['MAGICMTN_FIRECRACKER_CONFIG']).read_text())
-    root = Path(config['state_dir'])
-    if not root.is_absolute():
-        raise ValueError('state_dir must be absolute')
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (root / '.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        print(json.dumps(dispatch(json.load(sys.stdin), config, root)))
+    request = {}
+    try:
+        request = json.load(sys.stdin)
+        config = json.loads(Path(os.environ['MAGICMTN_FIRECRACKER_CONFIG']).read_text())
+        root = Path(config['state_dir'])
+        if not root.is_absolute():
+            raise ConfigurationFailure('state_dir must be absolute')
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (root / '.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            print(json.dumps({'ok': dispatch(request, config, root)}))
+    except Exception as error:
+        print(json.dumps(failure(error, request.get('op') if isinstance(request, dict) else None)))
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except Exception as error:
-        print(str(error), file=sys.stderr)
-        sys.exit(1)
+    main()
