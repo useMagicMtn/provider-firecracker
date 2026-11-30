@@ -1,5 +1,6 @@
 //! Local Firecracker lifecycle. Host prerequisites are never installed automatically.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use magicmtn_sdk::plugin::{ErrorCode, ProviderDiagnostics, ProviderError, ProviderFailure};
 use magicmtn_sdk::{
     BoxFuture, ExecResult, ProviderSandbox, SandboxBackend, SandboxState, ScpDirection,
     image_registry::{Image, PreparedImage},
@@ -8,10 +9,54 @@ use serde_json::{Value, json};
 use std::{path::Path, process::Stdio};
 use tokio::{io::AsyncWriteExt, process::Command};
 pub struct Firecracker;
+fn failure(reason: &str, message: &str, action: &str, operation: &str) -> anyhow::Error {
+    ProviderFailure {
+        error: ProviderError {
+            code: ErrorCode::UpstreamUnavailable,
+            retryable: false,
+            message: message.into(),
+        },
+        diagnostics: ProviderDiagnostics {
+            reason: reason.into(),
+            action: Some(action.into()),
+            upstream_status: None,
+            retry_after_ms: None,
+            context: [("operation".into(), operation.into())].into(),
+        },
+    }
+    .into()
+}
 async fn invoke(operation: Value) -> Result<Value> {
+    let op = operation["op"]
+        .as_str()
+        .filter(|op| {
+            matches!(
+                *op,
+                "prepare_image" | "create" | "status" | "terminate" | "exec"
+            )
+        })
+        .unwrap_or("adapter")
+        .to_owned();
+    invoke_inner(operation).await.map_err(|error|if error.is::<ProviderFailure>() {error} else {failure("adapter_failed","Firecracker adapter communication failed","Check Python, configuration and host prerequisites; inspect VM state before retrying.",&op)})
+}
+async fn invoke_inner(operation: Value) -> Result<Value> {
+    let op = operation["op"]
+        .as_str()
+        .filter(|op| {
+            matches!(
+                *op,
+                "prepare_image" | "create" | "status" | "terminate" | "exec"
+            )
+        })
+        .unwrap_or("adapter");
     ensure!(
         cfg!(target_os = "linux"),
-        "Firecracker requires Linux with /dev/kvm"
+        failure(
+            "host_unsupported",
+            "Firecracker requires Linux with KVM",
+            "Run the provider on a prepared Linux host with /dev/kvm access.",
+            op
+        )
     );
     let mut child = Command::new("python3")
         .args(["-c", include_str!("runtime.py")])
@@ -20,7 +65,14 @@ async fn invoke(operation: Value) -> Result<Value> {
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("Firecracker provider requires Python 3")?;
+        .map_err(|_| {
+            failure(
+                "python_unavailable",
+                "Could not start the Firecracker adapter",
+                "Install Python 3 on the provider host and check its executable path.",
+                op,
+            )
+        })?;
     child
         .stdin
         .take()
@@ -30,10 +82,34 @@ async fn invoke(operation: Value) -> Result<Value> {
     let output = child.wait_with_output().await?;
     ensure!(
         output.status.success(),
-        "Firecracker: {}",
-        String::from_utf8_lossy(&output.stderr)
+        failure(
+            "adapter_failed",
+            "Firecracker adapter process failed",
+            "Check Python and host prerequisites; inspect VM state before retrying.",
+            op
+        )
     );
-    Ok(serde_json::from_slice(&output.stdout)?)
+    let value: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+        failure(
+            "invalid_response",
+            "Invalid Firecracker adapter response",
+            "Check the provider package and Python runtime.",
+            op,
+        )
+    })?;
+    if let Some(raw) = value.get("failure") {
+        let diagnostic: ProviderFailure = serde_json::from_value(raw.clone())?;
+        diagnostic.validate()?;
+        return Err(diagnostic.into());
+    }
+    value.get("ok").cloned().ok_or_else(|| {
+        failure(
+            "invalid_response",
+            "Invalid Firecracker adapter envelope",
+            "Check the provider package and Python runtime.",
+            op,
+        )
+    })
 }
 impl SandboxBackend for Firecracker {
     fn prepare_image<'a>(
@@ -79,8 +155,16 @@ impl SandboxBackend for Firecracker {
                 .await?;
             ensure!(
                 !result.timed_out && result.exit_code == Some(0),
-                "guest command failed: {}",
-                result.stderr
+                failure(
+                    if result.timed_out {
+                        "command_timeout"
+                    } else {
+                        "command_failed"
+                    },
+                    "Firecracker guest command did not complete successfully",
+                    "Use bounded execution to inspect exit status; check completion before retrying.",
+                    "exec"
+                )
             );
             Ok(result.stdout)
         })

@@ -6,7 +6,7 @@ Preserve the sandbox lifecycle and execution contracts documented in the [README
 
 Use a Rust toolchain supporting edition 2024 and Python 3.11+ for development and packaging. The runtime uses only Python's standard library; there are no Python packages to install. Live VM operations require Linux, KVM, and the host prerequisites in [README.md](README.md). Unit tests can run without Firecracker or KVM, including on macOS.
 
-Local development currently uses the SDK and provider framework from a sibling `magicmtn` checkout:
+Local development currently uses the SDK and provider framework from a sibling `magicmtn` checkout at the revision in [SDK_REVISION](SDK_REVISION):
 
 ```text
 src/
@@ -61,6 +61,8 @@ Build on the Linux architecture you intend to distribute:
 magic provider install --file dist/firecracker-0.2.0-linux-x86_64.tar.gz
 ```
 
-Use the archive matching your version and architecture. Packaging needs Python 3.11+ for `tomllib`. It produces `dist/firecracker-<version>-<os>-<arch>.tar.gz`, containing `provider`, `package.json`, and `LICENSE`. The manifest records protocol version 1 and the executable's SHA-256 checksum. Firecracker, Python, OpenSSH, kernels, root filesystems, keys, and host network configuration remain external prerequisites.
+Use the archive matching your version and architecture. Packaging needs Python 3.11+ for `tomllib`. It produces `dist/firecracker-<version>-<os>-<arch>.tar.gz`, containing `provider`, `package.json`, and `LICENSE`. The manifest records protocol version 5 and the executable's SHA-256 checksum. Firecracker, Python, OpenSSH, kernels, root filesystems, keys, and host network configuration remain external prerequisites.
 
 The packaging script can build on macOS for development, but VM operations remain Linux-only. Publish only verified Linux artifacts to the Registry. Before release, check provider discovery, archive contents, the executable checksum, and a live sandbox lifecycle. Use a new version and digest for changed released binaries, retain previous releases for existing session bindings, and preserve the Apache-2.0 license in distributions.
+
+Use a MagicMtn SDK host with credential-free protocol v5 support for structured failures. Legacy v1 dispatch retains its original error envelope.

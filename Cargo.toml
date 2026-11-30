@@ -1,6 +1,6 @@
 [package]
 name = "magicmtn-provider-firecracker"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Local Firecracker microVM sandbox provider for MagicMtn"
@@ -13,6 +13,7 @@ include = [
     "tests/**/*.py",
     "Cargo.toml",
     "Cargo.lock",
+    "SDK_REVISION",
     "README.md",
     "CONTRIBUTING.md",
     "AGENTS.md",
@@ -29,3 +30,6 @@ magicmtn-provider-framework = "0.1.0"
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["process", "io-util", "macros", "rt"] }
+
+[package.metadata.magicmtn]
+protocol-version = 5
