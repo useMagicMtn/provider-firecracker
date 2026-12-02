@@ -35,4 +35,4 @@ Run checks relevant to the change. Runtime changes need Rust and Python checks. 
 - Do not silently change guest users, prepared image mappings, machine resources, or advertised capabilities. Do not add automatic host setup or image downloads.
 - Keep `Cargo.lock` stable unless changing dependencies intentionally. Do not commit `.cargo/config.toml`, `target/`, `dist/`, Python bytecode, private keys, VM state, or local host configuration.
 - Preserve the Apache-2.0 license. Released binary changes need new versions and digests; preserve existing releases and session bindings.
-- GitHub Actions CI is intentionally absent for now. Do not add workflows unless requested.
+- Keep the coverage workflow limited to local Rust and Python checks; VM integration requires a separately prepared Linux host.

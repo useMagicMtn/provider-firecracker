@@ -5,6 +5,13 @@
   </picture>
 </p>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/useMagicMtn/provider-firecracker" alt="Apache 2.0 license"></a>
+  <a href="https://app.codecov.io/gh/useMagicMtn/provider-firecracker"><img src="https://codecov.io/gh/useMagicMtn/provider-firecracker/branch/main/graph/badge.svg" alt="Code coverage"></a>
+</p>
+
+<p align="center"><a href="https://magicmtn.ai/registry/firecracker">View in the Provider Registry</a> &nbsp;•&nbsp; <a href="CONTRIBUTING.md">Contributing</a></p>
+
 # Firecracker provider for MagicMtn
 
 Run MagicMtn sandboxes in local Linux microVMs with [Firecracker](https://github.com/firecracker-microvm/firecracker).

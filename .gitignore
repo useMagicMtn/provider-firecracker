@@ -3,3 +3,8 @@
 /.cargo/*
 !/.cargo/config.toml.example
 __pycache__/
+/.venv/
+/.coverage
+/coverage-rust.lcov
+/coverage-python.xml
+*.profraw
