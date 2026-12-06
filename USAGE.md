@@ -27,6 +27,8 @@ Replace these paths and addresses with your prepared host configuration. Keep `s
 
 Prepare each TAP interface and any outbound routing/NAT on the host before use. Give each slot a distinct TAP interface, MAC address, and guest IP. Configure the guest's network, DNS, SSH authorized keys, and the corresponding trusted host key in `known_hosts`. The provider uses strict host key checking and does not enroll keys automatically. `user` defaults to `root` when omitted.
 
+Install `resize2fs` from e2fsprogs on the host for resource-selected computers. Request a disk at least as large as the prepared ext4 image. Each computer gets a private copy resized to its elected disk capacity.
+
 ## Prepare Canonical
 
 Read the Canonical manifests for your installation:

@@ -132,6 +132,16 @@ def ssh(record, argv, timeout, limit):
             'truncated': truncated, 'elapsed_ms': int((time.monotonic() - start) * 1000)}
 
 
+def resize_rootfs(path, disk_gib):
+    size = disk_gib * (1 << 30)
+    if not 5 <= disk_gib <= 100 or path.stat().st_size > size:
+        raise ConfigurationFailure('requested disk cannot hold the prepared root filesystem')
+    # Only grow the private copy. The prepared template remains immutable.
+    with path.open('r+b') as disk:
+        disk.truncate(size)
+    subprocess.run(['resize2fs', str(path)], check=True, capture_output=True, timeout=120)
+
+
 def prepare_image(images, config):
     architectures = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}
     architecture = architectures.get(platform.machine())
@@ -195,6 +205,8 @@ def dispatch(request, config, root):
         record = None
         try:
             shutil.copyfile(image['rootfs'], directory / 'rootfs.ext4')
+            if 'disk_gib' in request:
+                resize_rootfs(directory / 'rootfs.ext4', request['disk_gib'])
             sock = directory / 'api.sock'
             with (directory / 'console.log').open('wb') as log:
                 child = subprocess.Popen([config['firecracker'], '--api-sock', str(sock)],
@@ -209,7 +221,7 @@ def dispatch(request, config, root):
                 if not alive(record):
                     raise ProviderFailure('Firecracker exited during launch')
                 time.sleep(.05)
-            api(sock, '/machine-config', {'vcpu_count': 2, 'mem_size_mib': 2048})
+            api(sock, '/machine-config', {'vcpu_count': request.get('vcpu', 2), 'mem_size_mib': request.get('ram_mib', 2048)})
             api(sock, '/boot-source', {'kernel_image_path': image['kernel'], 'boot_args': slot['boot_args']})
             api(sock, '/drives/rootfs', {'drive_id': 'rootfs', 'path_on_host': str(directory / 'rootfs.ext4'), 'is_root_device': True, 'is_read_only': False})
             api(sock, '/network-interfaces/eth0', {'iface_id': 'eth0', 'host_dev_name': slot['tap'], 'guest_mac': slot['mac']})

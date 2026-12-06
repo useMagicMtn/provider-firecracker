@@ -62,6 +62,19 @@ class LifecycleTests(unittest.TestCase):
         with patch.object(runtime, 'identity', return_value='different'):
             self.assertFalse(runtime.alive({'pid': 123, 'start': '456'}))
 
+    def test_resize_cannot_shrink_prepared_filesystem(self):
+        disk = self.root / 'rootfs.ext4'
+        with disk.open('wb') as f:
+            f.truncate(6 << 30)
+        with patch.object(runtime.subprocess, 'run') as resize:
+            with self.assertRaises(runtime.ConfigurationFailure):
+                runtime.resize_rootfs(disk, 5)
+            self.assertEqual(disk.stat().st_size, 6 << 30)
+            resize.assert_not_called()
+            runtime.resize_rootfs(disk, 10)
+            self.assertEqual(disk.stat().st_size, 10 << 30)
+            self.assertEqual(resize.call_args.args[0], ['resize2fs', str(disk)])
+
     def test_unprepared_image_never_launches_vm(self):
         with patch.object(runtime.os, 'access', return_value=True), patch.dict(runtime.os.environ, {'MAGICMTN_FIRECRACKER_IMAGES': '{}'}), patch.object(runtime.subprocess, 'Popen') as launch:
             with self.assertRaises(KeyError):
