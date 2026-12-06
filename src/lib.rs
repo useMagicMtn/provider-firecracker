@@ -111,6 +111,22 @@ async fn invoke_inner(operation: Value) -> Result<Value> {
         )
     })
 }
+/// Shapes supported by the local machine-config and ext4 provisioning path.
+pub fn computer_offerings() -> Vec<magicmtn_sdk::computer::ComputerOffering> {
+    use magicmtn_sdk::computer::{ComputerOffering, OperatingSystem};
+    [(1, 1), (2, 4), (2, 8), (4, 8)]
+        .into_iter()
+        .map(|(vcpu, ram_gib)| ComputerOffering {
+            id: format!("linux-{vcpu}cpu-{ram_gib}gib"),
+            os: OperatingSystem::Linux,
+            vcpu,
+            ram_mib: ram_gib * 1024,
+            min_disk_gib: 5,
+            max_disk_gib: 100,
+        })
+        .collect()
+}
+
 impl SandboxBackend for Firecracker {
     fn prepare_image<'a>(
         &'a self,
@@ -119,6 +135,25 @@ impl SandboxBackend for Firecracker {
         Box::pin(async move {
             Ok(serde_json::from_value(
                 invoke(json!({"op":"prepare_image", "images":images})).await?,
+            )?)
+        })
+    }
+
+    fn create_computer<'a>(
+        &'a self,
+        template: &'a str,
+        _ttl_seconds: u32,
+        allocation: &'a magicmtn_sdk::computer::ComputerAllocation,
+    ) -> BoxFuture<'a, ProviderSandbox> {
+        Box::pin(async move {
+            let shape = computer_offerings()
+                .into_iter()
+                .find(|s| s.supports(allocation))
+                .ok_or_else(|| anyhow::anyhow!("unsupported Firecracker computer allocation"))?;
+            Ok(serde_json::from_value(
+                invoke(json!({"op":"create","template":template,"vcpu":shape.vcpu,
+                 "ram_mib":shape.ram_mib,"disk_gib":allocation.disk_gib}))
+                .await?,
             )?)
         })
     }
