@@ -6,11 +6,11 @@ Preserve the sandbox lifecycle and execution contracts documented in the [README
 
 Use a Rust toolchain supporting edition 2024 and Python 3.11+ for development and packaging. The runtime uses only Python's standard library; there are no Python packages to install. Live VM operations require Linux, KVM, and the host prerequisites in [README.md](README.md). Unit tests can run without Firecracker or KVM, including on macOS.
 
-Local development currently uses the SDK and provider framework from a sibling `magicmtn` checkout at the revision in [SDK_REVISION](SDK_REVISION):
+Local development currently uses the SDK and provider framework from a sibling `provider-sdk` checkout at the revision in [SDK_REVISION](SDK_REVISION):
 
 ```text
 src/
-  magicmtn/
+  provider-sdk/
   provider-firecracker/
 ```
 

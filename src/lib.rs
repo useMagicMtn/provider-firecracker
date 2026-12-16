@@ -144,7 +144,13 @@ impl SandboxBackend for Firecracker {
         template: &'a str,
         _ttl_seconds: u32,
         allocation: &'a magicmtn_sdk::computer::ComputerAllocation,
+        egress: &'a magicmtn_sdk::computer::EgressPolicy,
     ) -> BoxFuture<'a, ProviderSandbox> {
+        if !matches!(egress, magicmtn_sdk::computer::EgressPolicy::Unrestricted) {
+            return Box::pin(async {
+                anyhow::bail!("this provider cannot enforce restricted egress")
+            });
+        }
         Box::pin(async move {
             let shape = computer_offerings()
                 .into_iter()
@@ -158,7 +164,16 @@ impl SandboxBackend for Firecracker {
         })
     }
 
-    fn create<'a>(&'a self, template: &'a str) -> BoxFuture<'a, ProviderSandbox> {
+    fn create<'a>(
+        &'a self,
+        template: &'a str,
+        egress: &'a magicmtn_sdk::computer::EgressPolicy,
+    ) -> BoxFuture<'a, ProviderSandbox> {
+        if !matches!(egress, magicmtn_sdk::computer::EgressPolicy::Unrestricted) {
+            return Box::pin(async {
+                anyhow::bail!("this provider cannot enforce restricted egress")
+            });
+        }
         Box::pin(async move {
             Ok(serde_json::from_value(
                 invoke(json!({"op":"create", "template":template})).await?,

@@ -9,7 +9,8 @@ async fn main() -> anyhow::Result<()> {
         Terminate,
         Exec,
         ExecBounded,
-    ]);
+    ])
+    .with_egress();
     capabilities.computer_offerings = magicmtn_provider_firecracker::computer_offerings();
     magicmtn_provider_framework::run_sandbox(
         "firecracker",

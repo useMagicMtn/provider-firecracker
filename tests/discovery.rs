@@ -34,3 +34,29 @@ fn preparation_is_discoverable_without_host_configuration() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn restricted_creation_fails_before_host_access() {
+    use magicmtn_provider_firecracker::Firecracker;
+    use magicmtn_sdk::SandboxBackend;
+    use magicmtn_sdk::computer::{ComputerAllocation, EgressPolicy};
+
+    let policy = EgressPolicy::Restricted(vec![]);
+    let allocation = ComputerAllocation {
+        offering_id: "test".into(),
+        disk_gib: 1,
+    };
+    for result in [
+        Firecracker.create("test", &policy).await,
+        Firecracker
+            .create_computer("test", 60, &allocation, &policy)
+            .await,
+    ] {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("restricted egress")
+        );
+    }
+}

@@ -6,7 +6,7 @@ Use the [Google Rust Guide](https://google.github.io/styleguide/rustguide.html).
 
 ## Setup and commands
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, configuration, runtime behavior, and release checks. Locked local builds use a sibling `magicmtn` SDK checkout and `.cargo/config.toml` copied from the checked-in example.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, configuration, runtime behavior, and release checks. Locked local builds use a sibling `provider-sdk` SDK checkout and `.cargo/config.toml` copied from the checked-in example.
 
 - Build: `cargo build --locked`
 - Rust compilation and doc tests: `cargo test --locked`
