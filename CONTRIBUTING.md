@@ -6,20 +6,11 @@ Preserve the sandbox lifecycle and execution contracts documented in the [README
 
 Use a Rust toolchain supporting edition 2024 and Python 3.11+ for development and packaging. The runtime uses only Python's standard library; there are no Python packages to install. Live VM operations require Linux, KVM, and the host prerequisites in [README.md](README.md). Unit tests can run without Firecracker or KVM, including on macOS.
 
-Local development currently uses the SDK and provider framework from a sibling `provider-sdk` checkout at the revision in [SDK_REVISION](SDK_REVISION):
-
-```text
-src/
-  provider-sdk/
-  provider-firecracker/
-```
+Cargo downloads [magicmtn-sdk](https://crates.io/crates/magicmtn-sdk) and [magicmtn-provider-framework](https://crates.io/crates/magicmtn-provider-framework) from crates.io at the versions in `Cargo.lock`. Build from the provider directory.
 
 ```sh
-cp .cargo/config.toml.example .cargo/config.toml
 cargo build --locked
 ```
-
-Adjust the paths in the ignored `.cargo/config.toml` for your checkout layout. The manifest declares versioned SDK dependencies, but the current lockfile resolves them through local patches; use those patches for locked builds. A standalone release build needs compatible SDK crates and a lockfile resolved against its chosen dependency source. Do not silently update dependencies as part of unrelated changes.
 
 ## Architecture
 
@@ -57,8 +48,8 @@ For lifecycle, networking, or execution changes, also validate on a prepared Lin
 Build on the Linux architecture you intend to distribute:
 
 ```sh
-./package.sh
-magic provider install --file dist/firecracker-0.2.0-linux-x86_64.tar.gz
+archive=$(./package.sh)
+magic provider install --file "$archive"
 ```
 
 Use the archive matching your version and architecture. Packaging needs Python 3.11+ for `tomllib`. It produces `dist/firecracker-<version>-<os>-<arch>.tar.gz`, containing `provider`, `package.json`, and `LICENSE`. The manifest records protocol version 5 and the executable's SHA-256 checksum. Firecracker, Python, OpenSSH, kernels, root filesystems, keys, and host network configuration remain external prerequisites.
