@@ -16,13 +16,7 @@
 
 Run MagicMtn sandboxes in local Linux microVMs with [Firecracker](https://github.com/firecracker-microvm/firecracker).
 
-## Prerequisites
-
-Use a Linux host with a user-installed Firecracker binary, read/write access to `/dev/kvm`, Python 3.9+ with `os.pidfd_open` and `signal.pidfd_send_signal`, an OpenSSH client, and `resize2fs` from e2fsprogs.
-
-Prepare a compatible Linux kernel, an ext4 root filesystem with SSH and GNU Coreutils `timeout`, and one TAP network slot per concurrent VM. For MagicMtn Pi sessions, the guest also needs the MagicMtn sandbox agent and its dependencies. The provider does not install Firecracker, download or convert images, or configure host networking.
-
-## Installation and configuration
+## Installation
 
 Install from the MagicMtn Registry.
 
@@ -30,21 +24,35 @@ Install from the MagicMtn Registry.
 magic provider install firecracker
 ```
 
-Set these variables in the environment of the process running the provider:
+On a cloud VM or CI runner, choose a host that exposes `/dev/kvm` through nested virtualization or use a remote sandbox provider such as Modal or E2B.
 
-- `MAGICMTN_FIRECRACKER_CONFIG`: absolute path to a private JSON file describing Firecracker, prepared images, and network slots.
-- `MAGICMTN_FIRECRACKER_IMAGES`: optional JSON map from exact OCI image references with digests to prepared image labels in that file. You can instead record the image reference in the configuration entry.
+## Set up Linux
 
-See [the configuration example](USAGE.md#host-and-guest-configuration) for the file format and guest requirements. Set up the host and images before creating a sandbox. Prepare Canonical for the configured host, then start a sandbox using the default image.
+Use a Linux host with Firecracker, Python 3.9+ with pidfd support, OpenSSH, and `resize2fs` from e2fsprogs. The server user needs read/write access to `/dev/kvm` and `/dev/net/tun`.
+
+Choose one setup and save it in `~/.config/magicmtn/firecracker.json`.
+
+- [Prepare Canonical from a local Docker image](USAGE.md#prepare-canonical-from-a-local-docker-image) for one VM at a time. Supply a Firecracker kernel and the image digest. The provider creates the ext4 disk, sets up SSH, and finds the TAP interface. Use the optional [network helper](setup-tap.sh) to create a host-only link.
+- [Use your own disks and network slots](USAGE.md#host-and-guest-configuration) for custom images, guest users, or concurrent VMs.
+
+Start MagicMtn on the configured host.
+
+```sh
+magic server start
+```
+
+## Run a sandbox
+
+In another terminal, prepare Canonical and create a computer.
 
 ```sh
 magic images prepare canonical --provider firecracker
-magic computer new --provider firecracker
-magic computer exec SANDBOX_ID -- /bin/echo hello
-magic computer terminate SANDBOX_ID --yes
+sandbox_id=$(magic computer new --provider firecracker)
+magic computer exec "$sandbox_id" -- /bin/echo hello
+magic computer terminate "$sandbox_id" --yes
 ```
 
-Substitute the returned sandbox ID.
+The command prints `hello` from inside the VM. Terminating the computer deletes its private disk and releases the network slot.
 
 ## Computer offerings
 

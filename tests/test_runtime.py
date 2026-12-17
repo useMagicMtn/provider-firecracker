@@ -1,16 +1,50 @@
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 import uuid
 
 spec = importlib.util.spec_from_file_location('runtime', Path(__file__).parents[1] / 'src/runtime.py')
 runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
+
+
+class KvmTests(unittest.TestCase):
+    def test_create_checks_device_before_configuration(self):
+        for error, guidance in [(FileNotFoundError(), 'nested virtualization'),
+                                (PermissionError(), 'read/write access')]:
+            with (
+                self.subTest(error=error),
+                patch('builtins.open', side_effect=error),
+                patch.dict(runtime.os.environ, {}, clear=True),
+                patch.object(runtime.os, 'umask'),
+                patch.object(sys, 'stdin', io.StringIO('{"op":"create"}')),
+                patch.object(sys, 'stdout', io.StringIO()) as output,
+            ):
+                runtime.main()
+                failure = json.loads(output.getvalue())['failure']
+                self.assertEqual(failure['diagnostics']['reason'], 'kvm_unavailable')
+                self.assertIn(guidance, failure['diagnostics']['action'])
+                self.assertFalse(failure['error']['retryable'])
+
+    def test_device_query_and_close(self):
+        device = mock_open()
+        with patch('builtins.open', device), patch.object(runtime.fcntl, 'ioctl', return_value=12) as ioctl:
+            runtime.check_kvm()
+            device.assert_called_once_with('/dev/kvm', 'r+b', buffering=0)
+            ioctl.assert_called_once_with(device.return_value.fileno.return_value, 0xAE00)
+            device.return_value.__exit__.assert_called_once()
+
+    def test_unusable_device(self):
+        with patch('builtins.open', mock_open()), patch.object(runtime.fcntl, 'ioctl', side_effect=[OSError(), 11]):
+            for message in ('could not query', 'Incompatible'):
+                with self.assertRaisesRegex(runtime.ProviderFailure, message):
+                    runtime.check_kvm()
 
 
 class LifecycleTests(unittest.TestCase):
@@ -76,8 +110,13 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(resize.call_args.args[0], ['resize2fs', str(disk)])
 
     def test_unprepared_image_never_launches_vm(self):
-        with patch.object(runtime.os, 'access', return_value=True), patch.dict(runtime.os.environ, {'MAGICMTN_FIRECRACKER_IMAGES': '{}'}), patch.object(runtime.subprocess, 'Popen') as launch:
-            with self.assertRaises(KeyError):
+        with (
+            patch.object(runtime, 'check_host'),
+            patch.object(runtime, 'check_slots'),
+            patch.dict(runtime.os.environ, MAGICMTN_FIRECRACKER_IMAGES='{}'),
+            patch.object(runtime.subprocess, 'Popen') as launch,
+        ):
+            with self.assertRaises(runtime.ConfigurationFailure):
                 runtime.dispatch({'op': 'create', 'template': 'image:repo@sha256:x'}, {'images': {}}, self.root)
             launch.assert_not_called()
 
@@ -113,6 +152,7 @@ class ImagePreparationTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.kernel = self.root / 'vmlinux'
         self.kernel.write_bytes(b'prepared-kernel')
+        self.kernel.chmod(0o600)
         self.rootfs = self.root / 'canonical.ext4'
         self.rootfs.write_bytes(b'\0' * 1080 + b'\x53\xef')
         self.image = {'repository': 'ghcr.io/usemagicmtn/canonical', 'digest': 'sha256:' + 'a' * 64}
@@ -122,7 +162,7 @@ class ImagePreparationTests(unittest.TestCase):
 
     def prepare(self):
         with patch.object(runtime.platform, 'machine', return_value='x86_64'), patch.dict(runtime.os.environ, {'MAGICMTN_FIRECRACKER_IMAGES': '{}'}), patch.object(runtime.subprocess, 'Popen') as launch:
-            result = runtime.dispatch({'op': 'prepare_image', 'images': {'linux/amd64': self.image}}, self.config, self.root)
+            result = runtime.prepare_image({'linux/amd64': self.image}, self.config)
             launch.assert_not_called()
             return result
 
@@ -140,14 +180,24 @@ class ImagePreparationTests(unittest.TestCase):
         config = dict(self.config, state_dir=str(self.root / 'state'))
         config['images']['canonical']['platform'] = host_platform
         config_file = self.root / 'firecracker.json'
+        request = {'op': 'prepare_image', 'images': {host_platform: self.image}}
+        config['slots'] = [{'ssh_key': str(self.kernel), 'known_hosts': str(self.rootfs)}]
         config_file.write_text(json.dumps(config))
-        process = subprocess.run([sys.executable, str(Path(runtime.__file__))],
-            input=json.dumps({'op': 'prepare_image', 'images': {host_platform: self.image}}),
-            text=True, capture_output=True,
-            env=dict(runtime.os.environ, MAGICMTN_FIRECRACKER_CONFIG=str(config_file), MAGICMTN_FIRECRACKER_IMAGES='{}'),
-            timeout=5)
-        self.assertEqual(process.returncode, 0, process.stderr)
-        result = json.loads(process.stdout)["ok"]
+        with (
+            patch.dict(runtime.os.environ, MAGICMTN_FIRECRACKER_CONFIG=str(config_file), MAGICMTN_FIRECRACKER_IMAGES='{}'),
+            patch.object(runtime.os, 'umask'),
+            patch.object(runtime, 'check_kvm') as kvm,
+            patch.object(runtime, 'check_slots'),
+            patch.object(runtime, 'check_host') as host,
+            patch.object(runtime, 'check_resources') as resources,
+            patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
+            patch.object(sys, 'stdout', io.StringIO()) as output,
+        ):
+            runtime.main()
+            result = json.loads(output.getvalue())['ok']
+            kvm.assert_called_once()
+            host.assert_called_once()
+            resources.assert_called_once()
         self.assertEqual(result['image'], self.image)
         self.assertEqual(result['platform'], host_platform)
         self.assertEqual(list((self.root / 'state').iterdir()), [self.root / 'state/.lock'])
