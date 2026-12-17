@@ -168,6 +168,12 @@ class CanonicalTests(unittest.TestCase):
                 self.prepare()
             run.assert_not_called()
 
+    def test_guest_init_skips_an_already_mounted_devtmpfs(self):
+        init = runtime.BUILD_DISK.split("<<'INIT'\n")[1].split('mount -t proc')[0]
+        # A duplicate mount fails on kernels that already populated /dev.
+        script = 'mount() { exit 1; }\n' + init
+        subprocess.run(['sh'], input=script, text=True, check=True)
+
     def test_build_script_syntax(self):
         subprocess.run(['sh', '-n'], input=runtime.BUILD_DISK, text=True, check=True)
         init = runtime.BUILD_DISK.split("<<'INIT'\n")[1].split('\nINIT\n')[0]

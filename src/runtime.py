@@ -232,7 +232,8 @@ cat > /init <<'INIT'
 #!/bin/sh
 set -eu
 export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-mount -t devtmpfs devtmpfs /dev
+# Kernels with CONFIG_DEVTMPFS_MOUNT populate /dev before starting init.
+[ -c /dev/null ] || mount -t devtmpfs devtmpfs /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mkdir -p /dev/pts /run/sshd
@@ -291,6 +292,7 @@ def canonical_config(config, root):
     except ipaddress.AddressValueError as error:
         raise ConfigurationFailure('Set canonical.dns to a reachable IPv4 resolver address.') from error
     identity = hashlib.sha256(f'{reference} {dns} '.encode())
+    identity.update(BUILD_DISK.encode())
     with kernel.open('rb') as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             identity.update(chunk)
