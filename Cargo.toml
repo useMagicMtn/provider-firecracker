@@ -19,6 +19,7 @@ include = [
     "AGENTS.md",
     "LICENSE",
     "package.sh",
+    "setup-tap.sh",
     "USAGE.md",
     ".github/assets/*.svg",
 ]

@@ -1,8 +1,58 @@
 # Firecracker provider usage
 
+## Prepare Canonical from a local Docker image
+
+Use this setup for one Linux microVM at a time. Install the [host prerequisites](README.md#set-up-linux), iproute2, and Docker. Use a trusted Docker daemon that the server user can access. Allow access to Alpine package repositories during preparation. Reserve at least 8 GiB for the template and a VM copy, plus Docker working space.
+
+### Connect the host and guest
+
+Use an unused TAP interface with address `172.16.0.1/30` on the host. The provider finds it by address and checks the interface type, link state, and permissions. The guest uses `172.16.0.2`.
+
+To create the link, download and review [setup-tap.sh](setup-tap.sh). Run it as the user who starts MagicMtn, using sudo for the script only.
+
+```sh
+sudo sh setup-tap.sh "$(id -un)"
+```
+
+The script creates `magic-tap0` and assigns it to that user. It leaves forwarding, NAT, and firewall rules unchanged. For outbound access, configure routing and a reachable DNS resolver for the guest. After a host reboot, recreate the link. To remove a link you created with the script, terminate the VM first, then run `sudo ip tuntap del dev magic-tap0 mode tap`.
+
+### Select the kernel and image
+
+Use a [Firecracker-compatible Linux kernel](https://github.com/firecracker-microvm/firecracker/blob/main/docs/rootfs-and-kernel-setup.md) for your host architecture. Choose an uncompressed ELF `vmlinux` on x86_64 or `Image` on arm64. The kernel needs built-in ext4, virtio block and network drivers, and devtmpfs.
+
+```sh
+magic --local images list --format json
+```
+
+Find Canonical's `linux/amd64` or `linux/arm64` manifest for this host. Replace `YOUR_DIGEST` with the 64 hexadecimal characters after `sha256:`. Pull that exact image into the server user's Docker daemon.
+
+```sh
+docker pull ghcr.io/usemagicmtn/canonical@sha256:YOUR_DIGEST
+```
+
+Save the same reference and the absolute kernel path in `~/.config/magicmtn/firecracker.json`. Set `dns` to a resolver accessible from the guest. It defaults to the host at `172.16.0.1`.
+
+```json
+{
+  "canonical": {
+    "kernel": "/home/alice/vms/vmlinux",
+    "reference": "ghcr.io/usemagicmtn/canonical@sha256:YOUR_DIGEST",
+    "dns": "172.16.0.1"
+  }
+}
+```
+
+MagicMtn looks for `firecracker` on the provider's executable path and stores VM files under `~/.local/share/magicmtn/firecracker`. You can override these locations with the top-level `firecracker` and `state_dir` fields.
+
+### Prepare and run
+
+Run `magic server start` on the host. In a second terminal, [prepare Canonical and run a sandbox](README.md#run-a-sandbox). On first preparation, the provider runs the local image in a temporary Docker container, adds OpenSSH and GNU Coreutils, and creates a 4 GiB ext4 template. It generates a client key and pins the guest host key for root access over SSH. Keep the state directory private and preserve it across restarts.
+
+Each VM boots a writable copy. Keep the kernel, DNS setting, and image reference stable while the preparation is in use. To choose your own network, guest user, or SSH keys, use the explicit configuration below.
+
 ## Host and guest configuration
 
-Set `MAGICMTN_FIRECRACKER_CONFIG` in the provider process environment to the absolute path of a private JSON file, for example:
+For prebuilt disks, save a private JSON file at `~/.config/magicmtn/firecracker.json`. Use `images` and `slots` together in place of the top-level `canonical` setting.
 
 ```json
 {
@@ -31,6 +81,8 @@ Install `resize2fs` from e2fsprogs on the host for resource-selected computers. 
 
 ## Prepare Canonical
 
+For a prebuilt disk, match the configured image to the local catalog.
+
 Read the Canonical manifests for your installation:
 
 ```sh
@@ -39,10 +91,9 @@ magic --local images list --format json
 
 Set `images.canonical.reference` to the Canonical repository and digest for your Linux host's architecture, joined as `REPOSITORY@DIGEST`. Set `platform` to the corresponding `linux/amd64` or `linux/arm64` value. Use the kernel and ext4 root filesystem you prepared from that Canonical image. Include Python 3, Pi, `/opt/magicmtn/runtime`, and a writable `/computer` directory in the guest, along with SSH and GNU Coreutils `timeout`.
 
-Export the configuration path before starting MagicMtn:
+Start MagicMtn as the user who owns the configuration.
 
 ```sh
-export MAGICMTN_FIRECRACKER_CONFIG="$HOME/.config/magicmtn/firecracker.json"
 magic server start
 ```
 
@@ -56,7 +107,7 @@ Preparation selects the host platform, validates the configured image reference,
 
 ## Explicit image mappings
 
-You can also map exact OCI image references to image labels in the provider environment:
+If you run the provider through an SDK host, you can set a custom configuration path and map exact OCI image references to image labels in the provider environment.
 
 ```sh
 export MAGICMTN_FIRECRACKER_CONFIG=/home/alice/.config/magicmtn/firecracker.json

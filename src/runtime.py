@@ -1,6 +1,8 @@
 """One invocation per RPC; durable state and an allocation lock span runner restarts."""
 import fcntl
+import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import platform
@@ -13,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -142,6 +145,216 @@ def resize_rootfs(path, disk_gib):
     subprocess.run(['resize2fs', str(path)], check=True, capture_output=True, timeout=120)
 
 
+def require_tool(command, package):
+    if not command or not shutil.which(command):
+        raise ProviderFailure(
+            f'{package} executable is unavailable', 'prerequisite_missing',
+            f'Install {package} and check the executable path for the provider user.')
+
+
+def check_resources(root, ram_mib, disk_bytes):
+    if shutil.disk_usage(root).free < disk_bytes:
+        raise ProviderFailure('Insufficient space for the VM disk', 'capacity_exhausted',
+                              'Free space on the state directory filesystem or select a smaller image.')
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith('MemAvailable:') and int(line.split()[1]) < ram_mib * 1024:
+            raise ProviderFailure('Insufficient available memory for the VM', 'capacity_exhausted',
+                                  'Free host memory or select a smaller computer.')
+
+
+def check_tap(name):
+    if not isinstance(name, str) or name not in (interface for _, interface in socket.if_nameindex()):
+        raise ConfigurationFailure('Configured TAP interface is missing. Create it on the provider host.')
+    interface = Path('/sys/class/net') / name
+    try:
+        flags = int((interface / 'tun_flags').read_text(), 0)
+        up = int((interface / 'flags').read_text(), 0) & 1
+        owner = int((interface / 'owner').read_text())
+        group = int((interface / 'group').read_text())
+    except (ValueError, OSError) as error:
+        raise ConfigurationFailure('Cannot inspect TAP settings. Check the interface type and sysfs access.') from error
+    if not (flags & 0x0002) or not up:  # IFF_TAP
+        raise ConfigurationFailure('The network slot needs a TAP interface in the UP state.')
+    if os.geteuid() != 0 and (owner not in (-1, os.geteuid()) or
+                              group not in (-1, os.getegid(), *os.getgroups())):
+        raise ConfigurationFailure('Grant the provider user access to the configured TAP owner and group.')
+
+
+def check_host(config, root):
+    require_tool(config.get('firecracker'), 'Firecracker')
+    require_tool('ssh', 'OpenSSH client')
+    require_tool('resize2fs', 'resize2fs (e2fsprogs)')
+    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+        raise ConfigurationFailure('Use Linux with Python 3.9+ supporting pidfd_open and pidfd_send_signal.')
+    if len(os.fsencode(root / ('x' * 36) / 'api.sock')) >= 108:
+        raise ConfigurationFailure('Use a shorter state_dir to fit the Firecracker Unix socket path.')
+    if not os.access('/dev/net/tun', os.R_OK | os.W_OK):
+        raise ConfigurationFailure('Grant the provider user read/write access to /dev/net/tun.')
+
+
+def check_slots(config):
+    if not isinstance(config.get('slots'), list) or not config['slots']:
+        raise ConfigurationFailure('Configure at least one TAP network slot.')
+    for key in ('tap', 'mac', 'guest_ip'):
+        values = [slot.get(key) for slot in config['slots']]
+        if not all(values) or len(set(values)) != len(values):
+            raise ConfigurationFailure(f'Give each network slot a distinct {key}.')
+    for slot in config['slots']:
+        check_tap(slot['tap'])
+        if not slot.get('boot_args'):
+            raise ConfigurationFailure('Set boot_args for each TAP network slot.')
+
+
+def check_keys(slots):
+    for slot in slots:
+        for key in ('ssh_key', 'known_hosts'):
+            path = Path(slot.get(key, ''))
+            if not path.is_file() or not os.access(path, os.R_OK) or not path.stat().st_size:
+                raise ConfigurationFailure(f'Configure a readable, nonempty {key} file for each network slot.')
+            if key == 'ssh_key' and path.stat().st_uid == os.geteuid() and path.stat().st_mode & 0o077:
+                raise ConfigurationFailure('Restrict the SSH private key to its owner so OpenSSH can use it.')
+
+
+# Run only in the pinned local Canonical container. The only stdout is the disk.
+BUILD_DISK = r"""
+set -eu
+exec 3>&1 1>&2
+cd /
+mkdir -p /root/.ssh
+chmod 700 /root/.ssh
+read -r key
+printf '%s\n' "$key" > /root/.ssh/authorized_keys
+cat > /guest_key
+chmod 600 /guest_key
+apk add --no-cache openssh-server coreutils e2fsprogs
+printf 'root:%s\n' "$(cat /proc/sys/kernel/random/uuid)" | chpasswd
+cat > /init <<'INIT'
+#!/bin/sh
+set -eu
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /run/sshd
+mount -t devpts devpts /dev/pts
+ip link set lo up
+ip addr add 172.16.0.2/30 dev eth0
+ip link set eth0 up
+ip route add default via 172.16.0.1
+exec /usr/sbin/sshd -D -e -f /dev/null -h /guest_key \
+    -o AuthenticationMethods=publickey -o PermitRootLogin=prohibit-password
+INIT
+chmod 755 /init
+mkdir /stage
+for entry in /*; do
+    case "$entry" in
+        /stage) ;;
+        /dev|/proc|/sys|/run) mkdir "/stage$entry" ;;
+        *) cp -a "$entry" /stage/ ;;
+    esac
+done
+printf 'nameserver %s\n' "$1" > /stage/etc/resolv.conf
+mkfs.ext4 -q -F -d /stage /disk.ext4 4096M
+cat /disk.ext4 >&3
+"""
+
+
+def discover_tap():
+    require_tool('ip', 'iproute2')
+    try:
+        result = subprocess.run(['ip', '-j', '-4', 'addr', 'show'], capture_output=True,
+                                timeout=5, check=True)
+        matches = [item['ifname'] for item in json.loads(result.stdout)
+                   if any(address.get('local') == '172.16.0.1' and address.get('prefixlen') == 30
+                          for address in item.get('addr_info', []))]
+    except (ValueError, KeyError, subprocess.SubprocessError) as error:
+        raise ConfigurationFailure('Cannot inspect TAP addresses. Check iproute2 on the host.') from error
+    if len(matches) != 1:
+        raise ConfigurationFailure('Provide one TAP with 172.16.0.1/30. Run setup-tap.sh for a new network.')
+    return matches[0]
+
+
+def canonical_config(config, root):
+    source = config['canonical']
+    if not isinstance(source, dict):
+        raise ConfigurationFailure('Set canonical to an object containing kernel and reference.')
+    reference = source.get('reference', '')
+    if not re.fullmatch(r'ghcr\.io/usemagicmtn/canonical@sha256:[0-9a-f]{64}', reference):
+        raise ConfigurationFailure('Set canonical.reference to the exact Canonical repository and manifest digest.')
+    if 'images' in config or 'slots' in config:
+        raise ConfigurationFailure('Use either canonical or explicit images and slots in this configuration.')
+    kernel = Path(source.get('kernel', ''))
+    if not kernel.is_absolute() or not kernel.is_file() or not os.access(kernel, os.R_OK):
+        raise ConfigurationFailure('Set canonical.kernel to a readable, absolute Firecracker kernel path.')
+    try:
+        dns = str(ipaddress.IPv4Address(source.get('dns', '172.16.0.1')))
+    except ipaddress.AddressValueError as error:
+        raise ConfigurationFailure('Set canonical.dns to a reachable IPv4 resolver address.') from error
+    identity = hashlib.sha256(f'{reference} {dns} '.encode())
+    with kernel.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            identity.update(chunk)
+    label = 'canonical-' + identity.hexdigest()
+    directory = root / 'canonical' / label
+    image = dict(reference=reference, kernel=str(directory / 'kernel'), rootfs=str(directory / 'rootfs.ext4'))
+    slot = dict(tap=discover_tap(), guest_ip='172.16.0.2', mac='06:00:00:00:00:01',
+                ssh_key=str(directory / 'id_ed25519'), known_hosts=str(directory / 'known_hosts'),
+                user='root', boot_args='reboot=k panic=1 pci=off root=/dev/vda rw init=/init')
+    return dict(config, canonical=dict(source, dns=dns), images={label: image}, slots=[slot])
+
+
+def validate_disk(path):
+    with path.open('rb') as rootfs:
+        rootfs.seek(1024 + 56)
+        if rootfs.read(2) != b'\x53\xef':
+            raise ConfigurationFailure('prepared rootfs must contain an ext4 filesystem')
+
+
+def build_canonical(source, directory, host_platform):
+    if directory.exists():
+        return
+    kernel = Path(source.get('kernel', ''))
+    with kernel.open('rb') as stream:
+        header = stream.read(64)
+    if host_platform == 'linux/amd64':
+        compatible = header.startswith(b'\x7fELF\x02\x01') and header[18:20] == b'\x3e\x00'
+    else:
+        compatible = header[56:60] == b'ARM\x64'
+    if not compatible:
+        raise ConfigurationFailure('Use a Firecracker x86_64 ELF vmlinux or arm64 Image matching this host.')
+    check_resources(directory.parent.parent, 1024, 8 << 30)
+    require_tool('docker', 'Docker')
+    require_tool('ssh-keygen', 'OpenSSH ssh-keygen')
+    directory.parent.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory.parent) as temporary:
+        stage = Path(temporary)
+        shutil.copyfile(kernel, stage / 'kernel')
+        try:
+            for name in ('id_ed25519', 'guest_key'):
+                subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(stage / name)],
+                               check=True, capture_output=True, timeout=15)
+        except subprocess.SubprocessError as error:
+            raise ProviderFailure('Could not generate guest SSH keys', 'prerequisite_missing',
+                                  'Check ssh-keygen and available disk space.') from error
+        (stage / 'known_hosts').write_text('172.16.0.2 ' + (stage / 'guest_key.pub').read_text())
+        keys = (stage / 'id_ed25519.pub').read_bytes() + (stage / 'guest_key').read_bytes()
+        (stage / 'guest_key').unlink()
+        disk = stage / 'rootfs.ext4'
+        command = ['docker', 'run', '--pull=never', '--rm', '-i', '--platform', host_platform,
+                   '--user', '0', '--entrypoint', '/bin/sh', source['reference'], '-c', BUILD_DISK, 'build', source['dns']]
+        try:
+            with disk.open('xb') as output:
+                subprocess.run(command, input=keys, stdout=output, stderr=subprocess.DEVNULL,
+                               timeout=300, check=True)
+        except subprocess.SubprocessError as error:
+            raise ProviderFailure('Canonical disk creation failed', 'image_build_failed',
+                                  'Check Docker access, the local image digest, Alpine package access and disk space.') from error
+        if disk.stat().st_size != 4 << 30:
+            raise ConfigurationFailure('Incomplete Canonical disk. Check available storage.')
+        validate_disk(disk)
+        stage.rename(directory)
+
+
 def prepare_image(images, config):
     architectures = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}
     architecture = architectures.get(platform.machine())
@@ -173,33 +386,78 @@ def prepare_image(images, config):
         raise ConfigurationFailure('prepared image reference differs from the requested digest')
     if definition.get('platform', host_platform) != host_platform:
         raise ConfigurationFailure('prepared image platform differs from the host')
+    if 'canonical' in config:
+        build_canonical(config['canonical'], Path(definition['rootfs']).parent, host_platform)
     for name in ('kernel', 'rootfs'):
         path = Path(definition[name])
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.R_OK):
             raise ConfigurationFailure('prepared ' + name + ' must be an absolute, readable file')
-    with Path(definition['rootfs']).open('rb') as rootfs:
-        rootfs.seek(1024 + 56)
-        if rootfs.read(2) != b'\x53\xef':
-            raise ConfigurationFailure('prepared rootfs must contain an ext4 filesystem')
+    validate_disk(Path(definition['rootfs']))
     mapping[reference] = label
     return {'image': image, 'platform': host_platform, 'artifact': label,
             'configuration': {'MAGICMTN_FIRECRACKER_IMAGES': json.dumps(mapping)}}
 
 
+def check_kvm():
+    # Linux KVM_GET_API_VERSION queries the device without creating a VM.
+    kvm_get_api_version = 0xAE00
+    try:
+        with open('/dev/kvm', 'r+b', buffering=0) as device:
+            version = fcntl.ioctl(device.fileno(), kvm_get_api_version)
+    except FileNotFoundError as error:
+        raise ProviderFailure(
+            'Firecracker requires /dev/kvm, which is missing on this host',
+            'kvm_unavailable',
+            'Enable KVM on the Linux host. On a cloud VM or CI runner, choose a host with nested virtualization or use a remote sandbox provider.',
+        ) from error
+    except PermissionError as error:
+        raise ProviderFailure(
+            'Access to /dev/kvm was denied',
+            'kvm_unavailable',
+            'Grant the provider user read/write access to /dev/kvm and allow KVM device access in the runner.',
+        ) from error
+    except OSError as error:
+        raise ProviderFailure(
+            'Firecracker could not query /dev/kvm',
+            'kvm_unavailable',
+            'Check the Linux KVM modules and verify that the host exposes a working KVM device.',
+        ) from error
+    if version != 12:
+        raise ProviderFailure(
+            'Incompatible KVM API version',
+            'kvm_unavailable',
+            'Use a Linux host with KVM API version 12.',
+        )
+
+
 def dispatch(request, config, root):
     op = request['op']
+    if op in ('prepare_image', 'create'):
+        check_host(config, root)
+        if 'canonical' in config:
+            config = canonical_config(config, root)
+        check_slots(config)
     if op == 'prepare_image':
-        return prepare_image(request['images'], config)
+        result = prepare_image(request['images'], config)
+        check_keys(config['slots'])
+        disk = Path(config['images'][result['artifact']]['rootfs'])
+        check_resources(root, 1024, disk.stat().st_size)
+        return result
     if op == 'create':
-        if not os.access('/dev/kvm', os.R_OK | os.W_OK):
-            raise ProviderFailure('KVM access is unavailable', 'kvm_unavailable', 'Use a Linux KVM host and grant the provider user read/write access to /dev/kvm.')
         template = request['template'].removeprefix('image:').split('|', 1)[0]
         mapping = json.loads(os.environ.get('MAGICMTN_FIRECRACKER_IMAGES', '{}'))
-        image = config['images'][mapping[template]]
+        image = config['images'].get(mapping.get(template))
+        if not image or image.get('reference', template) != template:
+            raise ConfigurationFailure('Prepare the requested image for this Firecracker configuration before creating a VM.')
         used = {json.loads(p.read_text())['slot']['tap'] for p in root.glob('*/record.json')}
         slot = next((s for s in config['slots'] if s['tap'] not in used), None)
         if slot is None:
             raise ProviderFailure('No free prepared network slots', 'capacity_exhausted', 'Terminate unused sandboxes and confirm process cleanup before reusing a slot.')
+        check_keys([slot])
+        size = Path(image['rootfs']).stat().st_size
+        if 'disk_gib' in request and size > request['disk_gib'] << 30:
+            raise ConfigurationFailure('requested disk cannot hold the prepared root filesystem')
+        check_resources(root, request.get('ram_mib', 2048), size)
         directory = root / str(uuid.uuid4())
         directory.mkdir(mode=0o700)
         record = None
@@ -273,11 +531,22 @@ def main():
     request = {}
     try:
         request = json.load(sys.stdin)
-        config = json.loads(Path(os.environ['MAGICMTN_FIRECRACKER_CONFIG']).read_text())
+        if request.get('op') in ('create', 'prepare_image'):
+            check_kvm()
+        path = Path(os.environ.get('MAGICMTN_FIRECRACKER_CONFIG', '~/.config/magicmtn/firecracker.json')).expanduser()
+        if not path.is_absolute() or not path.is_file():
+            raise ConfigurationFailure('Create ~/.config/magicmtn/firecracker.json or set MAGICMTN_FIRECRACKER_CONFIG to its absolute path.')
+        config = json.loads(path.read_text())
+        if 'canonical' in config:
+            config.setdefault('firecracker', 'firecracker')
+            config.setdefault('state_dir', str(Path.home() / '.local/share/magicmtn/firecracker'))
         root = Path(config['state_dir'])
         if not root.is_absolute():
             raise ConfigurationFailure('state_dir must be absolute')
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError as error:
+            raise ConfigurationFailure('Use a private state_dir writable by the provider user.') from error
         with (root / '.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             print(json.dumps({'ok': dispatch(request, config, root)}))
