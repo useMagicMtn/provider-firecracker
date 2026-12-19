@@ -122,7 +122,8 @@ class LifecycleTests(unittest.TestCase):
 
     def ssh(self, script, timeout=.5, limit=32):
         real_popen = subprocess.Popen
-        def launch(*args, **kwargs):
+        def launch(command, **kwargs):
+            self.assertEqual(command[-1], 'cd /computer && exec true')
             return real_popen([sys.executable, '-c', script], **kwargs)
         record = {'slot': {'ssh_key': '/unused', 'known_hosts': '/unused', 'guest_ip': '127.0.0.1'}}
         with patch.object(runtime.subprocess, 'Popen', side_effect=launch):
