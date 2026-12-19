@@ -104,7 +104,7 @@ def ssh(record, argv, timeout, limit):
     command = ['ssh', '-F', '/dev/null', '-i', slot['ssh_key'], '-o', 'IdentitiesOnly=yes',
                '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
                '-o', 'ConnectTimeout=5', '-o', 'UserKnownHostsFile=' + slot['known_hosts'],
-               '--', slot.get('user', 'root') + '@' + slot['guest_ip'], shlex.join(argv)]
+               '--', slot.get('user', 'root') + '@' + slot['guest_ip'], 'cd /computer && exec ' + shlex.join(argv)]
     start = time.monotonic()
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = bytearray(), bytearray()
